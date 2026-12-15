@@ -1,0 +1,368 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TravelBuddy Map</title>
+    <style>
+      html,
+      body,
+      #map,
+      #embed-wrap {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        background: #e8eaed;
+      }
+      body {
+        position: relative;
+        overflow: hidden;
+        font-family: system-ui, sans-serif;
+      }
+      #embed-wrap iframe {
+        display: block;
+        width: 100%;
+        height: 100%;
+        border: 0;
+      }
+      #status {
+        display: none;
+        align-items: center;
+        justify-content: center;
+        height: 100%;
+        padding: 1.5rem;
+        color: #5f6368;
+        text-align: center;
+        font-size: 0.95rem;
+      }
+      #status.show {
+        display: flex;
+      }
+      #pin-dock {
+        display: none;
+        position: absolute;
+        top: 12px;
+        right: 12px;
+        z-index: 5;
+        max-width: min(220px, 46vw);
+        max-height: calc(100% - 24px);
+        overflow: auto;
+        padding: 8px;
+        border-radius: 14px;
+        background: rgba(255, 255, 255, 0.94);
+        box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
+        border: 1px solid rgba(15, 23, 42, 0.08);
+      }
+      #pin-dock.show {
+        display: block;
+      }
+      #pin-dock button {
+        display: flex;
+        width: 100%;
+        align-items: center;
+        gap: 8px;
+        margin: 0 0 6px;
+        padding: 7px 8px;
+        border: 0;
+        border-radius: 10px;
+        background: transparent;
+        text-align: left;
+        cursor: pointer;
+        font: inherit;
+        color: #1c1917;
+      }
+      #pin-dock button:last-child {
+        margin-bottom: 0;
+      }
+      #pin-dock button:hover,
+      #pin-dock button.is-selected {
+        background: rgba(15, 23, 42, 0.06);
+      }
+      #pin-dock .dot {
+        width: 10px;
+        height: 10px;
+        border-radius: 999px;
+        flex-shrink: 0;
+        box-shadow: 0 0 0 2px #fff;
+      }
+      #pin-dock .label {
+        min-width: 0;
+        font-size: 12px;
+        font-weight: 600;
+        line-height: 1.25;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="map" hidden></div>
+    <div id="embed-wrap" hidden>
+      <iframe
+        id="embed"
+        title="Google Maps"
+        loading="lazy"
+        referrerpolicy="strict-origin-when-cross-origin"
+        allowfullscreen
+      ></iframe>
+    </div>
+    <div id="pin-dock" aria-label="Tagged places"></div>
+    <div id="status" class="show">Loading Google Maps…</div>
+    <script>
+      const mapEl = document.getElementById('map');
+      const embedWrap = document.getElementById('embed-wrap');
+      const embed = document.getElementById('embed');
+      const status = document.getElementById('status');
+      const pinDock = document.getElementById('pin-dock');
+
+      let map = null;
+      let markers = [];
+      let trailLine = null;
+      let youMarker = null;
+      let lastPayload = null;
+      let mapsReady = false;
+      let loadingKey = null;
+
+      function showStatus(message) {
+        status.textContent = message || '';
+        status.classList.toggle('show', Boolean(message));
+        mapEl.hidden = Boolean(message);
+        embedWrap.hidden = Boolean(message);
+        if (message) pinDock.classList.remove('show');
+      }
+
+      function renderPinDock(payload, { visible }) {
+        const places = payload.places || [];
+        pinDock.innerHTML = '';
+        if (!visible || !places.length) {
+          pinDock.classList.remove('show');
+          return;
+        }
+        places.forEach((place) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          if (place.id === payload.selectedPlaceId) btn.classList.add('is-selected');
+          const dot = document.createElement('span');
+          dot.className = 'dot';
+          dot.style.background = colorForPlace(place, payload);
+          const label = document.createElement('span');
+          label.className = 'label';
+          label.textContent = place.name || 'Place';
+          btn.append(dot, label);
+          btn.addEventListener('click', () => {
+            parent.postMessage({ type: 'tb-map-place', placeId: place.id }, '*');
+          });
+          pinDock.appendChild(btn);
+        });
+        pinDock.classList.add('show');
+      }
+
+      function pinSvg(color) {
+        const encoded = encodeURIComponent(
+          `<svg xmlns="http://www.w3.org/2000/svg" width="28" height="40" viewBox="0 0 28 40">
+            <path fill="${color}" stroke="#fff" stroke-width="2"
+              d="M14 1C7.4 1 2 6.4 2 13c0 9.1 12 26 12 26s12-16.9 12-26C26 6.4 20.6 1 14 1z"/>
+            <circle cx="14" cy="13" r="4.5" fill="#fff"/>
+          </svg>`,
+        );
+        return {
+          url: `data:image/svg+xml;charset=UTF-8,${encoded}`,
+          scaledSize: new google.maps.Size(28, 40),
+          anchor: new google.maps.Point(14, 40),
+        };
+      }
+
+      function clearOverlays() {
+        markers.forEach((m) => m.setMap(null));
+        markers = [];
+        if (trailLine) {
+          trailLine.setMap(null);
+          trailLine = null;
+        }
+        if (youMarker) {
+          youMarker.setMap(null);
+          youMarker = null;
+        }
+      }
+
+      const DEFAULT_TAG_COLORS = {
+        pass: '#22A06B',
+        stay: '#E67E22',
+        overnight: '#0F766E',
+        planned: '#7C3AED',
+      };
+
+      function colorForPlace(place, payload) {
+        const colors = { ...DEFAULT_TAG_COLORS, ...(payload.tagColors || {}) };
+        return colors[place.tag] || '#64748B';
+      }
+
+      function applyJsMap(payload) {
+        const center = payload.center || { lat: 16.4023, lng: 120.596 };
+        const zoom = payload.zoom || 12;
+
+        if (!map) {
+          map = new google.maps.Map(mapEl, {
+            center,
+            zoom,
+            mapTypeId: 'roadmap',
+            clickableIcons: true,
+            gestureHandling: 'greedy',
+            fullscreenControl: true,
+            streetViewControl: true,
+            mapTypeControl: false,
+          });
+        } else {
+          map.panTo(center);
+          if (payload.zoom) map.setZoom(payload.zoom);
+        }
+
+        clearOverlays();
+
+        const bounds = new google.maps.LatLngBounds();
+        let hasBounds = false;
+
+        (payload.places || []).forEach((place) => {
+          if (place?.latitude == null || place?.longitude == null) return;
+          const selected = place.id === payload.selectedPlaceId;
+          const position = { lat: Number(place.latitude), lng: Number(place.longitude) };
+          const color = colorForPlace(place, payload);
+          const marker = new google.maps.Marker({
+            map,
+            position,
+            title: place.name,
+            zIndex: selected ? 999 : place.tag === 'planned' ? 150 : 200,
+            icon: pinSvg(color),
+          });
+          marker.addListener('click', () => {
+            parent.postMessage({ type: 'tb-map-place', placeId: place.id }, '*');
+          });
+          markers.push(marker);
+          bounds.extend(position);
+          hasBounds = true;
+        });
+
+        const trail = (payload.trail || [])
+          .filter((p) => p?.latitude != null && p?.longitude != null)
+          .map((p) => ({ lat: Number(p.latitude), lng: Number(p.longitude) }));
+        if (trail.length >= 2) {
+          trailLine = new google.maps.Polyline({
+            path: trail,
+            geodesic: true,
+            strokeColor: '#1B4332',
+            strokeOpacity: 0.7,
+            strokeWeight: 3,
+            map,
+          });
+        }
+
+        if (payload.userCoords?.lat != null && payload.userCoords?.lng != null) {
+          const pos = {
+            lat: Number(payload.userCoords.lat),
+            lng: Number(payload.userCoords.lng),
+          };
+          youMarker = new google.maps.Marker({
+            map,
+            position: pos,
+            title: 'You are here',
+            zIndex: 1000,
+            icon: pinSvg('#1A73E8'),
+          });
+          bounds.extend(pos);
+          hasBounds = true;
+        }
+
+        if (payload.selectedPlaceId) {
+          const sel = (payload.places || []).find((p) => p.id === payload.selectedPlaceId);
+          if (sel?.latitude != null) {
+            map.panTo({ lat: Number(sel.latitude), lng: Number(sel.longitude) });
+            map.setZoom(Math.max(map.getZoom() || 12, 14));
+            return;
+          }
+        }
+
+        if (hasBounds && !(payload.places || []).some((p) => p.id === payload.selectedPlaceId)) {
+          if ((payload.places || []).length === 1 && !payload.userCoords) {
+            map.setCenter(bounds.getCenter());
+            map.setZoom(13);
+          } else {
+            map.fitBounds(bounds, 56);
+          }
+        }
+      }
+
+      function applyEmbed(payload) {
+        const center = payload.center || { lat: 16.4023, lng: 120.596 };
+        const zoom = payload.zoom || 14;
+        const q =
+          payload.selectedPlaceId &&
+          (payload.places || []).find((p) => p.id === payload.selectedPlaceId)?.name
+            ? `${Number(center.lat)},${Number(center.lng)} (${
+                (payload.places || []).find((p) => p.id === payload.selectedPlaceId).name
+              })`
+            : `${Number(center.lat)},${Number(center.lng)}`;
+
+        // Classic Google Maps embed — roadmap with business/place labels (no API key).
+        embed.src = `https://www.google.com/maps?q=${encodeURIComponent(q)}&z=${zoom}&hl=en&output=embed`;
+        status.classList.remove('show');
+        mapEl.hidden = true;
+        embedWrap.hidden = false;
+        renderPinDock(payload, { visible: true });
+      }
+
+      function loadGoogleMaps(apiKey) {
+        if (mapsReady) return Promise.resolve();
+        if (loadingKey === apiKey && window.__tbMapsPromise) return window.__tbMapsPromise;
+
+        loadingKey = apiKey;
+        window.__tbMapsPromise = new Promise((resolve, reject) => {
+          const script = document.createElement('script');
+          script.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(
+            apiKey,
+          )}&v=weekly`;
+          script.async = true;
+          script.onload = () => {
+            mapsReady = true;
+            resolve();
+          };
+          script.onerror = () => reject(new Error('Google Maps failed to load'));
+          document.head.appendChild(script);
+        });
+        return window.__tbMapsPromise;
+      }
+
+      async function applyPayload(payload) {
+        lastPayload = payload;
+        const apiKey = (payload.apiKey || '').trim();
+        const center = payload.center || { lat: 16.4023, lng: 120.596 };
+
+        if (!apiKey) {
+          applyEmbed({ ...payload, center });
+          return;
+        }
+
+        try {
+          showStatus('Loading Google Maps…');
+          await loadGoogleMaps(apiKey);
+          status.classList.remove('show');
+          embedWrap.hidden = true;
+          mapEl.hidden = false;
+          applyJsMap({ ...payload, center });
+          renderPinDock(payload, { visible: false });
+        } catch {
+          applyEmbed({ ...payload, center });
+        }
+      }
+
+      window.addEventListener('message', (event) => {
+        const data = event.data;
+        if (!data || data.type !== 'tb-map-update') return;
+        applyPayload(data.payload || {});
+      });
+
+      // Ready handshake so the parent can send the first state.
+      parent.postMessage({ type: 'tb-map-ready' }, '*');
+    </script>
+  </body>
+</html>
